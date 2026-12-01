@@ -2103,26 +2103,32 @@ def sp_render_user_bar(user):
 
     st.html("""
 <style>
-/* full-width white bar: runs from the sidebar to the right edge and
-   stays at the top, so it never covers the cards underneath */
+/* Full-width white bar at the top: from the sidebar edge to the right edge */
 .st-key-sp_userbar{position:fixed !important;top:0;left:0;right:0;height:60px;
   z-index:99985;background:#FFFFFF;border-bottom:1px solid #D7E8DE;
   box-shadow:0 2px 10px rgba(0,103,71,.08);
   padding:0 28px 0 284px;display:flex !important;flex-direction:column;
-  justify-content:center;}
+  justify-content:center;margin:0 !important;box-sizing:border-box;}
 .st-key-sp_userbar > div{width:100%;}
 .st-key-sp_userbar [data-testid="stHorizontalBlock"]{gap:.6rem !important;
   flex-wrap:nowrap !important;align-items:center;}
 .st-key-sp_userbar [data-testid="stVerticalBlock"]{gap:0 !important;}
-.st-key-sp_userbar button{min-height:36px !important;height:36px !important;
+
+/* buttons: strong selectors so no page can restyle them */
+html body .st-key-sp_userbar button{min-height:36px !important;height:36px !important;
   border-radius:10px !important;border:1px solid #CFE6DA !important;
-  background:#F4FAF7 !important;padding:0 12px !important;}
-.st-key-sp_userbar button p{font-size:13px !important;font-weight:700 !important;
-  color:#006747 !important;margin:0 !important;line-height:1 !important;}
-.st-key-sp_userbar button:hover{background:#E3F3EA !important;border-color:#006747 !important;}
-.st-key-sp_signout button{background:#FEF2F2 !important;border-color:#FECACA !important;}
-.st-key-sp_signout button p{color:#B91C1C !important;}
-.st-key-sp_signout button:hover{background:#FEE2E2 !important;border-color:#DC2626 !important;}
+  background:#F4FAF7 !important;background-image:none !important;
+  box-shadow:none !important;transform:none !important;padding:0 12px !important;}
+html body .st-key-sp_userbar button *{font-size:13px !important;font-weight:700 !important;
+  color:#006747 !important;margin:0 !important;line-height:1 !important;opacity:1 !important;}
+html body .st-key-sp_userbar button:hover{background:#E3F3EA !important;
+  background-image:none !important;border-color:#006747 !important;}
+html body .st-key-sp_userbar .st-key-sp_signout button{background:#FEF2F2 !important;
+  background-image:none !important;border:1px solid #FECACA !important;}
+html body .st-key-sp_userbar .st-key-sp_signout button *{color:#B91C1C !important;}
+html body .st-key-sp_userbar .st-key-sp_signout button:hover{background:#FEE2E2 !important;
+  background-image:none !important;border-color:#DC2626 !important;}
+
 @media (max-width:900px){.st-key-sp_userbar{padding:0 12px 0 56px;}}
 </style>
 """)
@@ -4476,6 +4482,24 @@ def sp_render_floating_bot(projects_df):
             sp_chat_fragment(projects_df)
 
 
+def sp_render_overlay(user, projects_df):
+    """User bar + floating assistant inside ONE zero-height container, so
+    they add no blank space to the page layout."""
+
+    with st.container(key="sp_overlay"):
+
+        st.html(
+            "<style>.st-key-sp_overlay{gap:0 !important;height:0 !important;"
+            "min-height:0 !important;margin:0 !important;padding:0 !important;"
+            "overflow:visible !important;}"
+            ".st-key-sp_overlay [data-testid='stVerticalBlock']"
+            "{gap:0 !important;}</style>"
+        )
+
+        sp_render_user_bar(user)
+        sp_render_floating_bot(projects_df)
+
+
 # =====================================================================
 # USER MANAGEMENT PAGE (administrators only)
 # =====================================================================
@@ -5533,7 +5557,7 @@ def render_header(eyebrow, title, subtitle, badge, gap="0.9rem"):
     ).strftime("%b %d, %Y  •  %I:%M %p")
 
     st.markdown(f"""
-<style>.block-container [data-testid="stVerticalBlock"]{{gap:{gap} !important;}}.block-container [data-testid="stMarkdownContainer"] h2{{padding-top:0 !important;padding-bottom:0 !important;margin-top:12px !important;margin-bottom:8px !important;}}.block-container [data-testid="stMarkdownContainer"] h3{{padding-top:0 !important;padding-bottom:0 !important;}}</style>
+<style>.block-container [data-testid="stVerticalBlock"]{{gap:{gap} !important;}}@media (min-width:769px){{html body .block-container{{padding-top:max(0px, calc(78px - 5 * {gap})) !important;}}}}.block-container [data-testid="stMarkdownContainer"] h2{{padding-top:0 !important;padding-bottom:0 !important;margin-top:12px !important;margin-bottom:8px !important;}}.block-container [data-testid="stMarkdownContainer"] h3{{padding-top:0 !important;padding-bottom:0 !important;}}</style>
 <div style="position:relative;overflow:hidden;display:flex;align-items:center;background:linear-gradient(90deg, rgba(1,30,22,.72) 0%, rgba(1,30,22,.55) 35%, rgba(1,30,22,.12) 65%, rgba(1,30,22,0) 100%), url('data:image/jpeg;base64,{HEADER_BG_B64}');background-size:cover;background-position:center 55%;background-repeat:no-repeat;border-radius:16px;padding:16px 22px;border:1px solid rgba(255,255,255,.15);box-shadow:0 7px 18px rgba(0,0,0,.12);box-sizing:border-box;margin-bottom:10px;">
 <div style="position:relative;width:100%;display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:14px;">
 <div>
@@ -5557,11 +5581,8 @@ def render_header(eyebrow, title, subtitle, badge, gap="0.9rem"):
 </div>
 """, unsafe_allow_html=True)
 
-# User bar (name / role / change password / logout) at the top of every page
-sp_render_user_bar(SP_USER)
-
-# Floating cartoon assistant (bottom-right of every page, can be hidden)
-sp_render_floating_bot(SP_PROJECTS_DF)
+# User bar (top) + floating assistant (bottom-right) - one zero-height block
+sp_render_overlay(SP_USER, SP_PROJECTS_DF)
 
 # =====================================================
 # DASHBOARD
