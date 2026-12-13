@@ -2198,14 +2198,293 @@ SP_LIVE_NAMES = (
 )
 
 
-def sp_to_dt(series):
+# ---------------------------------------------------------------------
+# STAGE DATE COLUMNS
+# One Excel column per stage:  Under Scoping Date | Received on UAT Date |
+# UAT Completion Date | IS Review Date | CMC Date | Live Date | Deadline
+# ---------------------------------------------------------------------
+
+SP_STAGE_NAMES = {
+    "_scope": (
+        "under scoping date", "scoping date", "scope date"
+    ),
+    "_uat": (
+        "received on uat date", "received on uat", "uat received date",
+        "uat start date", "uat date"
+    ),
+    "_uat_done": (
+        "uat completion date", "uat completed date",
+        "uat complete date", "uat completion", "uat end date"
+    ),
+    "_isr": (
+        "is review date", "is review"
+    ),
+    "_cmc": (
+        "cmc date", "cmc"
+    ),
+    "_deadline": (
+        "deadline / due date", "deadline/due date", "deadline",
+        "due date", "deadline date"
+    ),
+}
+
+# order + label of the stages shown inside the "Stage Dates" table column
+SP_STAGE_ORDER = (
+    ("_scope", "Under Scoping"),
+    ("_uat", "Received on UAT"),
+    ("_uat_done", "UAT Completed"),
+    ("_isr", "IS Review"),
+    ("_cmc", "CMC"),
+    ("_live", "Live"),
+    ("_deadline", "Deadline"),
+)
+
+# cell values that mean "no date yet"
+SP_NOT_A_DATE = {"", "nan", "nat", "none", "tbd", "tba", "-", "n/a", "na"}
+
+
+def sp_parse_date(value):
+    """One cell -> Timestamp or NaT.
+
+    Text such as 30-12-2026 is read as DAY-MONTH-YEAR (Pakistan style).
+    Real Excel dates and ISO text (2026-12-30) are read as they are.
+    """
 
     try:
-        out = pd.to_datetime(series, errors="coerce", format="mixed")
+        if value is None or pd.isna(value):
+            return pd.NaT
     except (TypeError, ValueError):
-        out = pd.to_datetime(series, errors="coerce")
+        return pd.NaT
 
-    return out.dt.normalize()
+    if isinstance(value, str):
+
+        text = value.strip()
+
+        if text.lower() in SP_NOT_A_DATE:
+            return pd.NaT
+
+        iso = _re.match(r"^\d{4}-\d{1,2}-\d{1,2}", text) is not None
+
+        try:
+            import warnings as _warnings
+
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                out = pd.to_datetime(text, errors="coerce", dayfirst=not iso)
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
+
+        return out.normalize() if pd.notna(out) else pd.NaT
+
+    if pd.api.types.is_number(value):
+        return pd.NaT
+
+    try:
+        out = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError):
+        return pd.NaT
+
+    if pd.isna(out):
+        return pd.NaT
+
+    if out.tzinfo is not None:
+        out = out.tz_localize(None)
+
+    return out.normalize()
+
+
+def sp_to_dt(series):
+
+    return pd.Series(
+        [sp_parse_date(v) for v in series],
+        index=series.index,
+        dtype="datetime64[ns]"
+    )
+
+
+def sp_find_date_columns(columns):
+    """{'_scope': 'Under Scoping Date', '_uat': ..., '_live': ...}"""
+
+    names = {
+        c: _re.sub(r"\s+", " ", str(c)).strip().lower() for c in columns
+    }
+
+    found = {}
+
+    for key, wanted in SP_STAGE_NAMES.items():
+
+        for w in wanted:
+
+            hit = next((c for c, n in names.items() if n == w), None)
+
+            if hit is not None:
+                found[key] = hit
+                break
+
+    # old sheets: any "... UAT ... date" column that is not the completion
+    if "_uat" not in found:
+
+        hit = next(
+            (c for c, n in names.items()
+             if "uat" in n and "date" in n and "complet" not in n),
+            None
+        )
+
+        if hit is not None:
+            found["_uat"] = hit
+
+    live = next(
+        (c for c, n in names.items() if n in SP_LIVE_NAMES), None
+    ) or next(
+        (c for c, n in names.items() if "live" in n and "date" in n),
+        None
+    )
+
+    if live is not None:
+        found["_live"] = live
+
+    added = next(
+        (c for c, n in names.items() if n in SP_ADDED_NAMES), None
+    )
+
+    if added is not None:
+        found["_added"] = added
+
+    return found
+
+
+def sp_date_text(value):
+    """Cell -> (text to show, 'date' | 'text' | 'empty', Timestamp)."""
+
+    ts = sp_parse_date(value)
+
+    if pd.notna(ts):
+        return ts.strftime("%d-%m-%Y"), "date", ts
+
+    try:
+        raw = "" if value is None or pd.isna(value) else str(value).strip()
+    except (TypeError, ValueError):
+        raw = ""
+
+    if raw.lower() in SP_NOT_A_DATE:
+        return "", "empty", pd.NaT
+
+    return raw, "text", pd.NaT
+
+
+def sp_stage_timeline_html(row, cols, status="", today=None):
+    """Every date of one project (stages, Live, Deadline) stacked inside
+    ONE table cell. Empty / TBD dates are left out."""
+
+    items = []
+
+    for key, label in SP_STAGE_ORDER:
+
+        col = cols.get(key)
+
+        if col is None:
+            continue
+
+        text, kind, ts = sp_date_text(row[col])
+
+        if kind == "empty":
+            continue
+
+        items.append([key, label, text, kind, ts])
+
+    by_key = {it[0]: it for it in items}
+
+    # Live and Deadline both say the same text (BAU / On hold): 1 line
+    live, dead = by_key.get("_live"), by_key.get("_deadline")
+
+    if live and dead and live[3] == "text" and dead[3] == "text" \
+            and live[2].lower() == dead[2].lower():
+        live[1] = "Live / Deadline"
+        items.remove(dead)
+
+    lines = []
+
+    for key, label, text, kind, ts in items:
+
+        val_css = "stage-val"
+        flag = ""
+
+        if kind == "text":
+            val_css += " stage-note"
+
+        if key == "_deadline" and kind == "date" and today is not None \
+                and str(status).strip().upper() not in SP_DONE:
+
+            n = int((ts - today).days)
+
+            if n < 0:
+                val_css += " date-late"
+                flag = f'<span class="stage-flag date-late">{-n}d overdue</span>'
+
+            elif n == 0:
+                val_css += " date-soon"
+                flag = '<span class="stage-flag date-soon">due today</span>'
+
+            elif n <= 7:
+                val_css += " date-soon"
+                flag = f'<span class="stage-flag date-soon">in {n}d</span>'
+
+        lines.append(
+            '<div class="stage-line">'
+            f'<span class="stage-dot stage-{key[1:]}"></span>'
+            f'<span class="stage-lbl">{sp_esc(label)}{flag}</span>'
+            f'<span class="{val_css}">{sp_esc(text)}</span>'
+            '</div>'
+        )
+
+    if not lines:
+        return '<span class="date-tbd">TBD</span>'
+
+    return '<div class="stage-dates">' + "".join(lines) + "</div>"
+
+
+def sp_build_project_table(display_df):
+    """Project Details table:
+
+    Allocation | Category | Status | Mandate | Project Dates | Update
+
+    ALL dates (Under Scoping, Received on UAT, UAT Completed, IS Review,
+    CMC, Live and Deadline) are stacked in the single "Project Dates"
+    column so the table stays narrow.
+    """
+
+    cols = sp_find_date_columns(display_df.columns)
+    today = sp_today()
+
+    out = pd.DataFrame(index=display_df.index)
+
+    for c in ("Allocation", "Category", "Status", "Mandate"):
+        if c in display_df.columns:
+            out[c] = display_df[c]
+
+    status = (
+        display_df["Status"] if "Status" in display_df.columns
+        else pd.Series("", index=display_df.index)
+    )
+
+    if any(k in cols for k, _ in SP_STAGE_ORDER):
+        out["Project Dates"] = [
+            sp_stage_timeline_html(r, cols, s, today)
+            for (_, r), s in zip(display_df.iterrows(), status)
+        ]
+
+    # the legacy "Date" column (if any) is NOT swallowed by the date logic
+    consumed = {v for k, v in cols.items() if k != "_added"}
+    consumed |= set(out.columns) | {"Update"}
+
+    for c in display_df.columns:
+        if c not in consumed:
+            out[c] = display_df[c]
+
+    if "Update" in display_df.columns:
+        out["Update"] = display_df["Update"]
+
+    return out
 
 
 def sp_split_members(value):
@@ -2237,36 +2516,31 @@ def sp_project_frame(df):
 
     p["_status"] = p["Status"].str.upper()
 
-    names = {str(c): str(c).strip().lower() for c in p.columns}
-
-    added = next(
-        (c for c, n in names.items() if n in SP_ADDED_NAMES), None
-    )
-
-    live = next(
-        (c for c, n in names.items() if n in SP_LIVE_NAMES), None
-    ) or next(
-        (c for c, n in names.items() if "live" in n and "date" in n),
-        None
-    )
-
-    uat = next(
-        (c for c, n in names.items() if "uat" in n and "date" in n),
-        None
-    )
+    cols = sp_find_date_columns(p.columns)
 
     empty = pd.Series(pd.NaT, index=p.index, dtype="datetime64[ns]")
 
-    p["_added"] = sp_to_dt(p[added]) if added else empty
-    p["_live"] = sp_to_dt(p[live]) if live else empty
-    p["_uat"] = sp_to_dt(p[uat]) if uat else empty
+    for key in (
+        "_added", "_live", "_uat", "_uat_done",
+        "_scope", "_isr", "_cmc", "_deadline"
+    ):
+        p[key] = sp_to_dt(p[cols[key]]) if key in cols else empty
+
+    # no "date added" column -> the day scoping started is the day the
+    # project was added (used by "New projects" in the monthly report)
+    added_is_scope = "_added" not in cols and "_scope" in cols
+
+    if added_is_scope:
+        p["_added"] = p["_scope"]
 
     p["_members"] = p["Allocation"].apply(sp_split_members)
 
-    p.attrs["has_uat"] = uat is not None
-    p.attrs["uat_col"] = uat
-    p.attrs["live_col"] = live
-    p.attrs["added_col"] = added
+    p.attrs["has_uat"] = "_uat" in cols
+    p.attrs["uat_col"] = cols.get("_uat")
+    p.attrs["live_col"] = cols.get("_live")
+    p.attrs["added_col"] = cols.get("_added")
+    p.attrs["added_is_scope"] = added_is_scope
+    p.attrs["has_deadline"] = "_deadline" in cols
 
     return p
 
@@ -2305,6 +2579,9 @@ def sp_view(p, extra=None):
         "UAT Date": p["_uat"].apply(sp_fmt_date),
         "Live Date": p["_live"].apply(sp_fmt_date),
     })
+
+    if p.attrs.get("has_deadline", False):
+        out["Deadline"] = p["_deadline"].apply(sp_fmt_date)
 
     if not p.attrs.get("has_uat", True) and "UAT Date" in out:
         out = out.drop(columns=["UAT Date"])
@@ -2386,6 +2663,24 @@ def sp_overdue(p, today):
                 "Overdue Milestone": "UAT start",
                 "Due Date": sp_fmt_date(r["_uat"]),
                 "Days Overdue": int((today - r["_uat"]).days)
+            })
+
+    if p.attrs.get("has_deadline", False):
+
+        late_dl = pend[
+            pend["_deadline"].notna()
+            & (pend["_deadline"] < today)
+            & (pend["_deadline"] != pend["_live"])
+        ]
+
+        for _, r in late_dl.iterrows():
+            rows.append({
+                "Project": r["Mandate"],
+                "Team Member": r["Allocation"],
+                "Status": r["Status"],
+                "Overdue Milestone": "Deadline",
+                "Due Date": sp_fmt_date(r["_deadline"]),
+                "Days Overdue": int((today - r["_deadline"]).days)
             })
 
     cols = [
@@ -2555,11 +2850,16 @@ def sp_month_summary_text(p, y, m, today):
 # =====================================================================
 
 SP_CHIP = {
-    "uat":  ("#FEF3C7", "#92400E", "🟡 UAT starts"),
-    "live": ("#DCFCE7", "#166534", "🟢 Go-live"),
-    "done": ("#006747", "#FFFFFF", "✅ Went LIVE"),
-    "new":  ("#DBEAFE", "#1E40AF", "🆕 New project"),
-    "late": ("#FEE2E2", "#B91C1C", "🔴 Overdue"),
+    "scope":    ("#F5D0FE", "#86198F", "🟣 Under Scoping"),
+    "uat":      ("#FEF3C7", "#92400E", "🟡 Received on UAT"),
+    "uatdone":  ("#FFEDD5", "#9A3412", "🟠 UAT completed"),
+    "isr":      ("#CCFBF1", "#115E59", "🔷 IS Review"),
+    "cmc":      ("#E0E7FF", "#3730A3", "🟦 CMC"),
+    "live":     ("#DCFCE7", "#166534", "🟢 Go-live"),
+    "done":     ("#006747", "#FFFFFF", "✅ Went LIVE"),
+    "deadline": ("#1E293B", "#FFFFFF", "🏁 Deadline"),
+    "new":      ("#DBEAFE", "#1E40AF", "🆕 New project"),
+    "late":     ("#FEE2E2", "#B91C1C", "🔴 Overdue"),
 }
 
 SP_FONT = "font-family:Segoe UI,Arial,sans-serif;"
@@ -2625,7 +2925,10 @@ def sp_event_cards(items, today, empty_text):
             f"{sp_esc(it['project'])}</div>"
             f"<div style='font-size:12px;color:#6B7280;margin-top:2px;'>"
             f"👤 {sp_esc(it['member'] or 'Unassigned')}"
-            f" &nbsp;•&nbsp; {sp_esc(it['status'] or 'No status')}</div>"
+            f" &nbsp;•&nbsp; {sp_esc(it['status'] or 'No status')}"
+            + (f" &nbsp;•&nbsp; {sp_esc(it['what'])}"
+               if it.get("what") else "")
+            + "</div>"
             "</div>"
 
             "<div style='text-align:right;'>"
@@ -2634,7 +2937,7 @@ def sp_event_cards(items, today, empty_text):
             f"display:inline-block;'>{label}</div>"
             f"<div style='font-size:12px;font-weight:600;"
             f"color:{rel_color};margin-top:3px;'>"
-            f"{sp_rel_days(d, today)}</div></div>"
+            f"{sp_rel_text(d, today, it['kind'])}</div></div>"
             "</div>"
         )
 
@@ -2875,12 +3178,1209 @@ def sp_month_picker(prefix, today, years):
     return y, m
 
 
+# ---------------------------------------------------------------------
+# CALENDAR  -  month / week / year views built from every stage date
+# ---------------------------------------------------------------------
+
+# most important first: decides the colour of a day with several events
+SP_KIND_PRIORITY = (
+    "late", "deadline", "done", "live", "cmc", "isr",
+    "uatdone", "uat", "scope", "new"
+)
+
+SP_DUE_WHAT = {
+    "UAT": "Received on UAT",
+    "Go-live": "Go-live",
+    "Deadline": "Deadline",
+}
+
+
+def sp_kind_rank(kind):
+
+    return (
+        SP_KIND_PRIORITY.index(kind)
+        if kind in SP_KIND_PRIORITY else 99
+    )
+
+
+def sp_rel_text(d, today, kind):
+    """'in 3 days' / 'Today' / '5 days late' (overdue) / '5 days ago'."""
+
+    n = int((d - today).days)
+
+    if kind != "late" and n < 0:
+        return "Yesterday" if n == -1 else f"{-n} days ago"
+
+    return sp_rel_days(d, today)
+
+
+def sp_cal_events(p, today, member=None):
+    """Every dated milestone of every project, oldest first.
+
+    dict(kind, date, project, member, status, what, pending)
+    """
+
+    if member:
+        p = sp_filter_member(p, member)
+
+    out = []
+
+    for _, r in p.iterrows():
+
+        status = r["_status"]
+        pending = status not in SP_DONE
+
+        base = {
+            "project": r["Mandate"],
+            "member": r["Allocation"],
+            "status": r["Status"],
+            "pending": pending,
+        }
+
+        def add(kind, date, what):
+            if pd.notna(date):
+                out.append({**base, "kind": kind, "date": date,
+                            "what": what})
+
+        if not p.attrs.get("added_is_scope"):
+            add("new", r["_added"], "Added")
+
+        add("scope", r["_scope"], "Under Scoping")
+
+        uat = r["_uat"]
+
+        if pd.notna(uat):
+            missed = uat < today and status not in SP_UAT_OR_LATER
+            add("late" if missed else "uat", uat, "Received on UAT")
+
+        add("uatdone", r["_uat_done"], "UAT completed")
+        add("isr", r["_isr"], "IS Review")
+        add("cmc", r["_cmc"], "CMC")
+
+        live = r["_live"]
+
+        if pd.notna(live):
+
+            if status in SP_COMPLETED:
+                add("done", live, "Went LIVE")
+
+            elif pending:
+                add("late" if live < today else "live", live, "Go-live")
+
+        dl = r["_deadline"]
+
+        if pd.notna(dl) and pending \
+                and not (pd.notna(live) and dl == live):
+            add("late" if dl < today else "deadline", dl, "Deadline")
+
+    out.sort(key=lambda e: (e["date"], str(e["project"])))
+
+    return out
+
+
+def sp_upcoming_deadline(p, today, days):
+    """Pending projects whose DEADLINE (not go-live) falls in the window."""
+
+    if not p.attrs.get("has_deadline", False):
+        return p.iloc[0:0]
+
+    end = today + pd.Timedelta(days=days)
+    pend = sp_pending(p)
+
+    m = pend[
+        pend["_deadline"].notna()
+        & (pend["_deadline"] >= today)
+        & (pend["_deadline"] <= end)
+        & (pend["_deadline"] != pend["_live"])
+    ]
+
+    return m.sort_values("_deadline")
+
+
+def sp_cal_range(events, start, end):
+
+    return [e for e in events if start <= e["date"] <= end]
+
+
+def sp_cal_tag(e):
+    """'🔴 Overdue · Deadline' for overdue items, plain label otherwise."""
+
+    label = SP_CHIP[e["kind"]][2]
+
+    if e["kind"] == "late":
+        return f"{label} · {e['what']}"
+
+    return label
+
+
+def sp_cal_legend(events, kinds):
+    """Legend chips that also show how many events each type has."""
+
+    counts = {}
+
+    for e in events:
+        counts[e["kind"]] = counts.get(e["kind"], 0) + 1
+
+    chips = ""
+
+    for k in kinds:
+
+        bg, fg, label = SP_CHIP[k]
+        n = counts.get(k, 0)
+
+        chips += (
+            f"<span style='background:{bg};color:{fg};font-size:12px;"
+            f"font-weight:700;border-radius:20px;padding:3px 11px;"
+            f"margin:0 6px 6px 0;display:inline-block;"
+            f"opacity:{1 if n else .45};'>{label} · {n}</span>"
+        )
+
+    return f"<div style='{SP_FONT}margin:2px 0 10px 0;'>{chips}</div>"
+
+
+def sp_cal_month_html(events, y, m, today):
+
+    by_day = {}
+
+    for e in events:
+        d = e["date"]
+        if d.year == y and d.month == m:
+            by_day.setdefault(d.day, []).append(e)
+
+    weeks = _pycal.Calendar(firstweekday=0).monthdayscalendar(y, m)
+
+    head = "".join(
+        f"<th style='padding:8px 4px;background:#006747;color:#fff;"
+        f"font-size:12px;letter-spacing:.8px;'>{d}</th>"
+        for d in ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+    )
+
+    body = ""
+
+    for week in weeks:
+
+        body += "<tr>"
+
+        for idx, day in enumerate(week):
+
+            if day == 0:
+                body += (
+                    "<td style='background:#F3F4F6;border:1px solid "
+                    "#E5E7EB;height:112px;'></td>"
+                )
+                continue
+
+            is_today = (
+                today.year == y and today.month == m and today.day == day
+            )
+
+            bg = "#FFFBEB" if is_today else (
+                "#F8FAFC" if idx >= 5 else "#FFFFFF"
+            )
+
+            border = "2px solid #F5B300" if is_today \
+                else "1px solid #E5E7EB"
+
+            num_style = (
+                "background:#006747;color:#fff;" if is_today
+                else "color:#374151;"
+            )
+
+            cell = (
+                f"<div style='display:inline-block;min-width:22px;"
+                f"text-align:center;border-radius:11px;font-size:12px;"
+                f"font-weight:800;padding:1px 4px;margin-bottom:3px;"
+                f"{num_style}'>{day}</div>"
+            )
+
+            items = sorted(
+                by_day.get(day, []), key=lambda e: sp_kind_rank(e["kind"])
+            )
+
+            for e in items[:3]:
+
+                bgc, fg, tag = SP_CHIP[e["kind"]]
+                icon = tag.split(" ", 1)[0]
+                name = e["project"]
+
+                short = sp_esc(name if len(name) <= 14 else name[:13] + "…")
+
+                tip = sp_esc(
+                    f"{e['what']}: {name}"
+                    + (f" ({e['member']})" if e["member"] else "")
+                )
+
+                cell += (
+                    f"<div title='{tip}' "
+                    f"style='background:{bgc};color:{fg};font-size:11px;"
+                    f"font-weight:600;border-radius:6px;padding:2px 5px;"
+                    f"margin-bottom:2px;white-space:nowrap;"
+                    f"overflow:hidden;text-overflow:ellipsis;'>"
+                    f"{icon} {short}</div>"
+                )
+
+            if len(items) > 3:
+
+                rest = "&#10;".join(
+                    sp_esc(f"{e['what']}: {e['project']}")
+                    for e in items[3:]
+                )
+
+                cell += (
+                    f"<div title=\"{rest}\" style='font-size:11px;"
+                    f"color:#6B7280;font-weight:600;'>"
+                    f"+{len(items) - 3} more</div>"
+                )
+
+            body += (
+                f"<td style='vertical-align:top;border:{border};"
+                f"background:{bg};height:112px;padding:4px;'>{cell}</td>"
+            )
+
+        body += "</tr>"
+
+    return (
+        f"<div style='overflow-x:auto;{SP_FONT}'>"
+        "<table style='border-collapse:separate;border-spacing:0;"
+        "width:100%;min-width:700px;table-layout:fixed;"
+        "border-radius:12px;overflow:hidden;'>"
+        f"<tr>{head}</tr>{body}</table></div>"
+    )
+
+
+def sp_cal_week_html(events, start, today):
+    """7 columns (Mon-Sun), every event shown in full - nothing is cut."""
+
+    head = ""
+    body = ""
+
+    for i in range(7):
+
+        d = start + pd.Timedelta(days=i)
+        is_today = d == today
+
+        head += (
+            f"<th style='padding:8px 6px;"
+            f"background:{'#F5B300' if is_today else '#006747'};"
+            f"color:{'#1F2937' if is_today else '#FFFFFF'};"
+            f"text-align:center;'>"
+            f"<div style='font-size:11px;letter-spacing:.8px;'>"
+            f"{d.strftime('%a').upper()}</div>"
+            f"<div style='font-size:20px;font-weight:800;"
+            f"line-height:1.1;'>{d.day}</div>"
+            f"<div style='font-size:11px;opacity:.85;'>"
+            f"{d.strftime('%b')}</div></th>"
+        )
+
+        items = sorted(
+            [e for e in events if e["date"] == d],
+            key=lambda e: sp_kind_rank(e["kind"])
+        )
+
+        cell = ""
+
+        for e in items:
+
+            bgc, fg, _tag = SP_CHIP[e["kind"]]
+
+            cell += (
+                f"<div style='background:{bgc};color:{fg};"
+                f"border-radius:9px;padding:7px 8px;margin-bottom:6px;'>"
+                f"<div style='font-size:10.5px;font-weight:800;"
+                f"opacity:.92;'>{sp_esc(sp_cal_tag(e))}</div>"
+                f"<div style='font-size:12.5px;font-weight:700;"
+                f"line-height:1.25;word-break:break-word;margin-top:2px;'>"
+                f"{sp_esc(e['project'])}</div>"
+                f"<div style='font-size:11px;opacity:.85;margin-top:2px;'>"
+                f"👤 {sp_esc(e['member'] or 'Unassigned')}</div></div>"
+            )
+
+        if not cell:
+            cell = (
+                "<div style='color:#CBD5E1;text-align:center;"
+                "font-size:20px;padding-top:34px;'>·</div>"
+            )
+
+        bg = "#FFFBEB" if is_today else (
+            "#F8FAFC" if i >= 5 else "#FFFFFF"
+        )
+
+        border = "2px solid #F5B300" if is_today else "1px solid #E5E7EB"
+
+        body += (
+            f"<td style='vertical-align:top;border:{border};"
+            f"background:{bg};padding:6px;height:200px;'>{cell}</td>"
+        )
+
+    return (
+        f"<div style='overflow-x:auto;{SP_FONT}'>"
+        "<table style='border-collapse:separate;border-spacing:0;"
+        "width:100%;min-width:860px;table-layout:fixed;"
+        "border-radius:12px;overflow:hidden;'>"
+        f"<tr>{head}</tr><tr>{body}</tr></table></div>"
+    )
+
+
+def sp_cal_year_html(events, year, today):
+    """12 small month calendars. A coloured day has at least one event;
+    hover a day to see what is on it."""
+
+    by_day = {}
+
+    for e in events:
+        d = e["date"]
+        if d.year == year:
+            by_day.setdefault((d.month, d.day), []).append(e)
+
+    cards = ""
+
+    for m in range(1, 13):
+
+        weeks = _pycal.Calendar(firstweekday=0).monthdayscalendar(year, m)
+
+        total = sum(len(v) for (mm, _d), v in by_day.items() if mm == m)
+
+        is_now = today.year == year and today.month == m
+
+        head = "".join(
+            f"<th style='font-size:10px;color:#6B7280;font-weight:700;"
+            f"padding:2px 0;'>{d}</th>"
+            for d in ("M", "T", "W", "T", "F", "S", "S")
+        )
+
+        rows = ""
+
+        for week in weeks:
+
+            rows += "<tr>"
+
+            for day in week:
+
+                if day == 0:
+                    rows += "<td></td>"
+                    continue
+
+                items = sorted(
+                    by_day.get((m, day), []),
+                    key=lambda e: sp_kind_rank(e["kind"])
+                )
+
+                ring = (
+                    "outline:2px solid #F5B300;outline-offset:-2px;"
+                    if (is_now and today.day == day) else ""
+                )
+
+                if items:
+
+                    bgc, fg, _tag = SP_CHIP[items[0]["kind"]]
+
+                    tip = "&#10;".join(
+                        sp_esc(
+                            f"{SP_CHIP[e['kind']][2].split(' ', 1)[0]} "
+                            f"{e['what']}: {e['project']}"
+                        )
+                        for e in items
+                    )
+
+                    rows += (
+                        f"<td title=\"{day} {_pycal.month_abbr[m]}&#10;{tip}\" "
+                        f"style='background:{bgc};color:{fg};"
+                        f"font-weight:800;font-size:12px;height:28px;"
+                        f"text-align:center;border-radius:7px;"
+                        f"cursor:default;{ring}'>{day}</td>"
+                    )
+
+                else:
+
+                    rows += (
+                        f"<td style='color:#4B5563;font-size:12px;"
+                        f"height:28px;text-align:center;{ring}'>"
+                        f"{day}</td>"
+                    )
+
+            rows += "</tr>"
+
+        badge = (
+            f"<span style='background:#E8F5EF;color:#006747;"
+            f"font-size:11px;font-weight:800;border-radius:20px;"
+            f"padding:1px 9px;'>{total} event{'s' if total != 1 else ''}</span>"
+            if total else
+            "<span style='color:#9CA3AF;font-size:11px;'>no events</span>"
+        )
+
+        cards += (
+            f"<div style='background:#FFFFFF;"
+            f"border:{'2px solid #006747' if is_now else '1px solid #DDE5E1'};"
+            f"border-radius:14px;padding:10px 12px;"
+            f"box-shadow:0 2px 8px rgba(0,103,71,.05);'>"
+            f"<div style='display:flex;justify-content:space-between;"
+            f"align-items:center;margin-bottom:6px;'>"
+            f"<span style='font-size:15px;font-weight:800;color:#006747;'>"
+            f"{_pycal.month_name[m]}</span>{badge}</div>"
+            f"<table style='width:100%;border-collapse:separate;"
+            f"border-spacing:2px;table-layout:fixed;'>"
+            f"<tr>{head}</tr>{rows}</table></div>"
+        )
+
+    return (
+        f"<div style='{SP_FONT}display:grid;"
+        "grid-template-columns:repeat(auto-fill,minmax(235px,1fr));"
+        f"gap:14px;'>{cards}</div>"
+    )
+
+
+def _sp_cal_jump(anchor_key, jump_key):
+
+    value = st.session_state.get(jump_key)
+
+    if value:
+        st.session_state[anchor_key] = value
+
+
+def sp_cal_shift(anchor, view, step):
+
+    ts = pd.Timestamp(anchor)
+
+    if view == "Week":
+        ts = ts + pd.Timedelta(days=7 * step)
+    elif view == "Year":
+        ts = ts + pd.DateOffset(years=step)
+    else:
+        ts = ts + pd.DateOffset(months=step)
+
+    return ts.date()
+
+
+def sp_cal_title(anchor, view):
+
+    ts = pd.Timestamp(anchor)
+
+    if view == "Year":
+        return str(ts.year)
+
+    if view == "Week":
+
+        start = ts - pd.Timedelta(days=ts.weekday())
+        end = start + pd.Timedelta(days=6)
+
+        if start.year == end.year:
+            return f"{start.strftime('%d %b')} – {end.strftime('%d %b %Y')}"
+
+        return (
+            f"{start.strftime('%d %b %Y')} – {end.strftime('%d %b %Y')}"
+        )
+
+    return f"{_pycal.month_name[ts.month]} {ts.year}"
+
+
+def sp_cal_nav(today, view, prefix="sp_cal"):
+    """◀  title  ▶  | Today | jump to date.  Returns the anchor date.
+    One anchor is shared by Month / Week / Year, so switching view keeps
+    you in the same place.  Each prefix keeps its own anchor."""
+
+    key = f"{prefix}_anchor"
+    noun = {"Week": "week", "Month": "month", "Year": "year"}[view]
+
+    if key not in st.session_state:
+        st.session_state[key] = today.date()
+
+    anchor = st.session_state[key]
+
+    c1, c2, c3, c4, c5 = st.columns([1, 5, 1, 2, 3])
+
+    with c1:
+        if st.button("◀", key=f"{prefix}_prev", width="stretch",
+                     help=f"Previous {noun}"):
+            anchor = sp_cal_shift(anchor, view, -1)
+
+    with c3:
+        if st.button("▶", key=f"{prefix}_next", width="stretch",
+                     help=f"Next {noun}"):
+            anchor = sp_cal_shift(anchor, view, 1)
+
+    with c4:
+        if st.button("📍 Today", key=f"{prefix}_today", width="stretch",
+                     help="Come back to today"):
+            anchor = today.date()
+
+    st.session_state[key] = anchor
+
+    with c2:
+        st.html(
+            f"<div style='{SP_FONT}text-align:center;font-size:24px;"
+            f"font-weight:800;color:#006747;padding-top:2px;'>"
+            f"{sp_cal_title(anchor, view)}</div>"
+        )
+
+    with c5:
+
+        jump_key = f"{prefix}_jump_{anchor.isoformat()}"
+
+        st.date_input(
+            "Jump to date",
+            value=anchor,
+            key=jump_key,
+            format="DD/MM/YYYY",
+            on_change=_sp_cal_jump,
+            args=(key, jump_key),
+            label_visibility="collapsed",
+            help="Pick any date to jump straight to it"
+        )
+
+    return st.session_state[key]
+
+
+# ---------------------------------------------------------------------
+# FILTERS  (search / team member / quick presets)
+# ---------------------------------------------------------------------
+
+SP_KIND_COLOR = {
+    "scope": "#A21CAF", "uat": "#F59E0B", "uatdone": "#EA580C",
+    "isr": "#0D9488", "cmc": "#4F46E5", "live": "#16A34A",
+    "done": "#006747", "deadline": "#1E293B", "new": "#2563EB",
+    "late": "#DC2626",
+}
+
+# quick filters: label + a test applied to each event
+SP_PRESETS = {
+    "all": ("Everything", None),
+    "risk": ("⚠️ Overdue & deadlines",
+             lambda e: e["kind"] in ("late", "deadline")),
+    "live": ("🟢 Go-lives",
+             lambda e: e["what"] in ("Go-live", "Went LIVE")),
+    "uat": ("🧪 UAT",
+            lambda e: e["what"] in ("Received on UAT", "UAT completed")),
+    "approvals": ("✅ IS Review & CMC",
+                  lambda e: e["what"] in ("IS Review", "CMC")),
+    "custom": ("🎛️ Choose myself…", None),
+}
+
+SP_VIEW_HELP = {
+    "Month": "Full month grid. Hover a coloured chip to see the full "
+             "project name.",
+    "Week": "One week, day by day. Every event is shown in full.",
+    "Year": "All 12 months at a glance. Coloured days have events - "
+            "hover a day for details.",
+}
+
+
+def sp_kind_name(kind):
+    """'🟡 Received on UAT' -> 'Received on UAT' (no emoji, for charts)."""
+
+    return SP_CHIP[kind][2].split(" ", 1)[1]
+
+
+def sp_cal_reset_filters():
+
+    st.session_state["sp_cal_search"] = ""
+    st.session_state["sp_cal_member"] = "All"
+    st.session_state["sp_cal_preset"] = "all"
+    st.session_state.pop("sp_cal_kinds", None)
+
+
+def sp_cal_visible(events, text, preset, kinds):
+    """Apply the search box, the quick filter and the custom kinds."""
+
+    text = (text or "").strip().lower()
+    test = SP_PRESETS[preset][1]
+
+    out = []
+
+    for e in events:
+
+        if preset == "custom" and e["kind"] not in kinds:
+            continue
+
+        if test is not None and not test(e):
+            continue
+
+        if text and text not in e["project"].lower() \
+                and text not in (e["member"] or "").lower():
+            continue
+
+        out.append(e)
+
+    return out
+
+
+# ---------------------------------------------------------------------
+# REPORTS  (weekly / monthly / yearly / multi-year)
+# ---------------------------------------------------------------------
+
+def sp_period_range(view, anchor):
+
+    a = pd.Timestamp(anchor)
+
+    if view == "Week":
+        start = a - pd.Timedelta(days=a.weekday())
+        return start, start + pd.Timedelta(days=6)
+
+    if view == "Year":
+        return pd.Timestamp(a.year, 1, 1), pd.Timestamp(a.year, 12, 31)
+
+    return (
+        pd.Timestamp(a.year, a.month, 1),
+        pd.Timestamp(a.year, a.month, _pycal.monthrange(a.year, a.month)[1])
+    )
+
+
+def sp_prev_range(view, start):
+
+    if view == "Week":
+        s = start - pd.Timedelta(days=7)
+        return s, s + pd.Timedelta(days=6)
+
+    if view == "Year":
+        return (
+            pd.Timestamp(start.year - 1, 1, 1),
+            pd.Timestamp(start.year - 1, 12, 31)
+        )
+
+    return sp_period_range("Month", (start - pd.Timedelta(days=1)).date())
+
+
+def sp_report_counts(p, events, start, end):
+    """Numbers for one period."""
+
+    rng = [e for e in events if start <= e["date"] <= end]
+
+    def n(what):
+        return sum(1 for e in rng if e["what"] == what)
+
+    added = p["_added"]
+
+    return {
+        "live": n("Went LIVE"),
+        "new": int(((added >= start) & (added <= end)).sum()),
+        "pending": n("Go-live"),
+        "uat": n("Received on UAT"),
+        "uatdone": n("UAT completed"),
+        "isr": n("IS Review"),
+        "cmc": n("CMC"),
+        "late": sum(1 for e in rng if e["kind"] == "late"),
+    }
+
+
+def sp_delta_text(now, before, noun):
+
+    d = now - before
+
+    if d > 0:
+        return f"▲ {d} more than last {noun}"
+
+    if d < 0:
+        return f"▼ {-d} fewer than last {noun}"
+
+    return f"same as last {noun}"
+
+
+def sp_report_sections(rng, added_is_scope):
+    """[(title, events)] for the lists inside a report."""
+
+    def pick(fn):
+        return [e for e in rng if fn(e)]
+
+    new_what = "Under Scoping" if added_is_scope else "Added"
+
+    secs = [
+        ("✅ Went LIVE", pick(lambda e: e["what"] == "Went LIVE")),
+        ("🆕 New projects", pick(lambda e: e["what"] == new_what)),
+    ]
+
+    if not added_is_scope:
+        secs.append(
+            ("🟣 Started scoping",
+             pick(lambda e: e["what"] == "Under Scoping"))
+        )
+
+    secs += [
+        ("🟡 Received on UAT",
+         pick(lambda e: e["what"] == "Received on UAT")),
+        ("🟠 UAT completed",
+         pick(lambda e: e["what"] == "UAT completed")),
+        ("🔷 IS Review", pick(lambda e: e["what"] == "IS Review")),
+        ("🟦 CMC", pick(lambda e: e["what"] == "CMC")),
+        ("⏳ Go-live planned, not live yet",
+         pick(lambda e: e["what"] == "Go-live")),
+        ("🏁 Deadlines still open",
+         pick(lambda e: e["what"] == "Deadline")),
+        ("🔴 Overdue", pick(lambda e: e["kind"] == "late")),
+    ]
+
+    return secs
+
+
+def sp_member_table(rng, added_is_scope):
+    """Who did what in the period."""
+
+    new_what = "Under Scoping" if added_is_scope else "Added"
+
+    cols = {
+        "Went LIVE": "Went LIVE", new_what: "New projects",
+        "Received on UAT": "Received on UAT", "IS Review": "IS Review",
+        "CMC": "CMC",
+    }
+
+    rows = {}
+
+    for e in rng:
+
+        label = cols.get(e["what"])
+
+        if label is None:
+            continue
+
+        for name in (sp_split_members(e["member"]) or ["Unassigned"]):
+
+            r = rows.setdefault(name, {
+                "Team member": name, "New projects": 0,
+                "Received on UAT": 0, "IS Review": 0, "CMC": 0,
+                "Went LIVE": 0
+            })
+
+            r[label] += 1
+
+    out = pd.DataFrame(list(rows.values()))
+
+    if out.empty:
+        return out
+
+    out["Total"] = out[
+        ["New projects", "Received on UAT", "IS Review", "CMC", "Went LIVE"]
+    ].sum(axis=1)
+
+    return out.sort_values(
+        ["Total", "Team member"], ascending=[False, True]
+    ).reset_index(drop=True)
+
+
+def sp_df_excel(df, sheet="Report"):
+    """DataFrame -> .xlsx bytes (for the download buttons)."""
+
+    buf = BytesIO()
+
+    with pd.ExcelWriter(
+        buf, engine="openpyxl", datetime_format="DD-MM-YYYY"
+    ) as xw:
+
+        df.to_excel(xw, index=False, sheet_name=sheet)
+        ws = xw.sheets[sheet]
+
+        for i, col in enumerate(df.columns, start=1):
+            width = max(
+                [len(str(col))] + [len(str(v)) for v in df[col].head(300)]
+            ) + 2
+            ws.column_dimensions[get_column_letter(i)].width = min(width, 60)
+
+    return buf.getvalue()
+
+
+def sp_events_frame(rng):
+
+    return pd.DataFrame([
+        {
+            "Date": e["date"],
+            "Stage": e["what"],
+            "Project": e["project"],
+            "Team member": e["member"],
+            "Status": e["status"],
+        }
+        for e in rng
+    ], columns=["Date", "Stage", "Project", "Team member", "Status"])
+
+
+def sp_period_summary_text(p, rng, label, today, added_is_scope):
+    """Plain-text status update for the chosen period."""
+
+    # "LIVE" and "Live" are the same status: count them together
+    status = p["Status"].replace("", "Unspecified")
+    key = status.str.lower()
+    shown = status.groupby(key).agg(lambda s: s.value_counts().index[0])
+    counts = key.value_counts().rename(index=shown.to_dict())
+
+    lines = [
+        f"SMARTPAY PROJECT SUMMARY - {label}",
+        f"Prepared: {sp_fmt_date(today)}",
+        "",
+        f"Projects in scope: {len(p)}",
+        "  " + " | ".join(f"{k}: {v}" for k, v in counts.items()),
+        ""
+    ]
+
+    for title, items in sp_report_sections(rng, added_is_scope):
+
+        if not items:
+            continue
+
+        lines.append(f"{title.split(' ', 1)[1]}: {len(items)}")
+
+        for e in items:
+            lines.append(
+                f"  - {e['project']} ({e['member'] or 'unassigned'}) "
+                f"- {sp_fmt_date(e['date'])}"
+            )
+
+        lines.append("")
+
+    od = sp_overdue(p, today)
+
+    if len(od):
+
+        lines.append(f"OVERDUE TODAY: {len(od)}")
+
+        for _, r in od.head(10).iterrows():
+            lines.append(
+                f"  - {r['Project']} ({r['Team Member'] or 'unassigned'}) "
+                f"- {r['Overdue Milestone']} {r['Due Date']}, "
+                f"{r['Days Overdue']} days late"
+            )
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def sp_report_chart(rng, period, start):
+    """Stacked bars: how many events of each type, per day / month."""
+
+    if not rng:
+        return None
+
+    if period == "Year":
+        order = [_pycal.month_abbr[m] for m in range(1, 13)]
+
+        def bucket(e):
+            return _pycal.month_abbr[e["date"].month]
+
+    elif period == "Month":
+        last = _pycal.monthrange(start.year, start.month)[1]
+        order = [str(d) for d in range(1, last + 1)]
+
+        def bucket(e):
+            return str(e["date"].day)
+
+    else:
+        order = [
+            (start + pd.Timedelta(days=i)).strftime("%a %d")
+            for i in range(7)
+        ]
+
+        def bucket(e):
+            return e["date"].strftime("%a %d")
+
+    df = pd.DataFrame([
+        {"Period": bucket(e), "Type": sp_kind_name(e["kind"])}
+        for e in rng
+    ])
+
+    df = df.groupby(["Period", "Type"]).size().reset_index(name="Events")
+
+    fig = px.bar(
+        df, x="Period", y="Events", color="Type", barmode="stack",
+        category_orders={"Period": order},
+        color_discrete_map={
+            sp_kind_name(k): c for k, c in SP_KIND_COLOR.items()
+        }
+    )
+
+    fig.update_layout(
+        height=320, margin=dict(l=10, r=10, t=10, b=10),
+        legend_title_text="", xaxis_title="", yaxis_title="Events"
+    )
+
+    return fig
+
+
+def sp_render_multi_year(pm, events, today, years):
+    """Year-by-year comparison."""
+
+    chosen = st.multiselect(
+        "Years to compare",
+        years,
+        default=years[-6:],
+        key="sp_rpt_years",
+        help="Pick the years you want side by side."
+    )
+
+    if not chosen:
+        st.info("Pick at least one year to compare.")
+        return
+
+    chosen = sorted(chosen)
+
+    rows = []
+
+    for y in chosen:
+
+        c = sp_report_counts(
+            pm, events, pd.Timestamp(y, 1, 1), pd.Timestamp(y, 12, 31)
+        )
+
+        rows.append({
+            "Year": str(y),
+            "New projects": c["new"],
+            "Received on UAT": c["uat"],
+            "UAT completed": c["uatdone"],
+            "IS Review": c["isr"],
+            "CMC": c["cmc"],
+            "Went LIVE": c["live"],
+            "Go-live pending": c["pending"],
+            "Overdue": c["late"],
+        })
+
+    table = pd.DataFrame(rows)
+
+    best = table.loc[table["Went LIVE"].idxmax()]
+
+    k1, k2, k3, k4 = st.columns(4)
+
+    with k1:
+        st.html(sp_kpi("YEARS", len(chosen), "#6B7280",
+                       f"{chosen[0]} to {chosen[-1]}", "📚"))
+    with k2:
+        st.html(sp_kpi("WENT LIVE", int(table["Went LIVE"].sum()),
+                       "#006747", "in these years", "✅"))
+    with k3:
+        st.html(sp_kpi("NEW PROJECTS", int(table["New projects"].sum()),
+                       "#2563EB", "in these years", "🆕"))
+    with k4:
+        st.html(sp_kpi(
+            "BEST YEAR",
+            best["Year"] if best["Went LIVE"] else "–",
+            "#F59E0B",
+            f"{int(best['Went LIVE'])} go-lives" if best["Went LIVE"]
+            else "no go-lives yet", "🏆"))
+
+    sp_section("📊 Year by year", "Each bar is the number of projects that "
+               "reached that step in the year.")
+
+    long = table.melt(
+        id_vars="Year",
+        value_vars=["New projects", "Received on UAT", "IS Review",
+                    "CMC", "Went LIVE"],
+        var_name="Step", value_name="Projects"
+    )
+
+    fig = px.bar(
+        long, x="Year", y="Projects", color="Step", barmode="group",
+        color_discrete_map={
+            "New projects": "#2563EB", "Received on UAT": "#F59E0B",
+            "IS Review": "#0D9488", "CMC": "#4F46E5",
+            "Went LIVE": "#006747"
+        }
+    )
+
+    fig.update_layout(
+        height=330, margin=dict(l=10, r=10, t=10, b=10),
+        legend_title_text="", xaxis_title="", yaxis_title="Projects"
+    )
+
+    st.plotly_chart(fig, width="stretch")
+
+    sp_section("📈 Go-lives by month, year against year",
+               "See which months are busy.")
+
+    month_rows = []
+
+    for e in events:
+        if e["what"] == "Went LIVE" and e["date"].year in chosen:
+            month_rows.append({
+                "Month": _pycal.month_abbr[e["date"].month],
+                "Year": str(e["date"].year)
+            })
+
+    if month_rows:
+
+        md = pd.DataFrame(month_rows).groupby(
+            ["Month", "Year"]
+        ).size().reset_index(name="Went LIVE")
+
+        fig2 = px.bar(
+            md, x="Month", y="Went LIVE", color="Year", barmode="group",
+            category_orders={
+                "Month": [_pycal.month_abbr[m] for m in range(1, 13)]
+            }
+        )
+
+        fig2.update_layout(
+            height=300, margin=dict(l=10, r=10, t=10, b=10),
+            legend_title_text="", xaxis_title="", yaxis_title="Went LIVE"
+        )
+
+        st.plotly_chart(fig2, width="stretch")
+
+    else:
+        st.caption("No go-lives recorded in these years.")
+
+    sp_section("🧾 Numbers")
+
+    st.dataframe(table, hide_index=True, width="stretch")
+
+    st.download_button(
+        "⬇ Download year comparison (.xlsx)",
+        sp_df_excel(table, "Years"),
+        "SmartPay_Years_Comparison.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="sp_rpt_dl_years",
+        width="stretch"
+    )
+
+
+def sp_render_report(p, today, years, members):
+
+    c1, c2 = st.columns([3, 2])
+
+    with c1:
+        period = st.radio(
+            "Report type",
+            ["Week", "Month", "Year", "Multi"],
+            horizontal=True,
+            key="sp_rpt_period",
+            format_func=lambda v: {
+                "Week": "🗓️ Weekly", "Month": "📅 Monthly",
+                "Year": "📆 Yearly", "Multi": "📚 Multi-year"
+            }[v]
+        )
+
+    with c2:
+        member = st.selectbox(
+            "Team member", ["All"] + members, key="sp_rpt_member"
+        )
+
+    pm = p if member == "All" else sp_filter_member(p, member)
+    events = sp_cal_events(p, today, None if member == "All" else member)
+
+    if period == "Multi":
+        sp_render_multi_year(pm, events, today, years)
+        return
+
+    noun = {"Week": "week", "Month": "month", "Year": "year"}[period]
+
+    anchor = sp_cal_nav(today, period, "sp_rpt")
+    start, end = sp_period_range(period, anchor)
+    pstart, pend = sp_prev_range(period, start)
+
+    label = sp_cal_title(anchor, period)
+    if period == "Week":
+        label = "Week " + label
+
+    now = sp_report_counts(pm, events, start, end)
+    before = sp_report_counts(pm, events, pstart, pend)
+
+    def kpi(title, key, color, icon):
+        st.html(sp_kpi(
+            title, now[key], color,
+            sp_delta_text(now[key], before[key], noun), icon
+        ))
+
+    a, b, c = st.columns(3)
+
+    with a:
+        kpi("WENT LIVE", "live", "#006747", "✅")
+    with b:
+        kpi("NEW PROJECTS", "new", "#2563EB", "🆕")
+    with c:
+        kpi("GO-LIVE PENDING", "pending", "#F59E0B", "⏳")
+
+    d, e_, f, g = st.columns(4)
+
+    with d:
+        kpi("RECEIVED ON UAT", "uat", "#D97706", "🟡")
+    with e_:
+        kpi("IS REVIEW", "isr", "#0D9488", "🔷")
+    with f:
+        kpi("CMC", "cmc", "#4F46E5", "🟦")
+    with g:
+        kpi("OVERDUE", "late", "#DC2626", "🔴")
+
+    rng = [e for e in events if start <= e["date"] <= end]
+
+    sp_section(
+        f"📊 What happened - {label}",
+        "Every dated step in this period, by type."
+    )
+
+    fig = sp_report_chart(rng, period, start)
+
+    if fig is None:
+        st.info(f"No dates fall in this {noun}. Use ◀ ▶ to look at another "
+                f"{noun}.")
+    else:
+        st.plotly_chart(fig, width="stretch")
+
+    members_tbl = sp_member_table(rng, p.attrs.get("added_is_scope", False))
+
+    if not members_tbl.empty:
+
+        sp_section("👥 By team member")
+
+        st.dataframe(members_tbl, hide_index=True, width="stretch")
+
+    sp_section("📋 Project lists", "Open a section to see the projects.")
+
+    empty = []
+
+    for title, items in sp_report_sections(
+        rng, p.attrs.get("added_is_scope", False)
+    ):
+
+        if not items:
+            empty.append(title.split(" ", 1)[1])
+            continue
+
+        with st.expander(f"{title}  ({len(items)})",
+                         expanded=title.startswith("✅")):
+            st.html(sp_event_cards(items, today, ""))
+
+    if empty:
+        st.caption("Nothing in this period for: " + ", ".join(empty) + ".")
+
+    sp_section(
+        "📝 Ready-to-send status update",
+        "Copy this into an email, or download it."
+    )
+
+    summary = sp_period_summary_text(
+        pm, rng, label, today, p.attrs.get("added_is_scope", False)
+    )
+
+    st.code(summary, language=None)
+
+    safe = label.replace(" ", "_").replace("–", "to")
+
+    d1, d2 = st.columns(2)
+
+    with d1:
+        st.download_button(
+            "⬇ Download summary (.txt)",
+            summary,
+            f"SmartPay_Summary_{safe}.txt",
+            "text/plain",
+            key="sp_rpt_dl_txt",
+            width="stretch"
+        )
+
+    with d2:
+        st.download_button(
+            "⬇ Download all dates in this period (.xlsx)",
+            sp_df_excel(sp_events_frame(rng), "Dates"),
+            f"SmartPay_Dates_{safe}.xlsx",
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet",
+            key="sp_rpt_dl_xlsx",
+            width="stretch"
+        )
+
+
+# ---------------------------------------------------------------------
+# THE PAGE
+# ---------------------------------------------------------------------
+
 def sp_render_calendar_page(projects_df):
 
     render_header(
         'SMARTPAY PROJECT MANAGEMENT',
         '📅 Project Calendar',
-        'See what is due, what is late, and what happened each month.',
+        'See what is due, what is late, and what happened each week, '
+        'month and year.',
         'CALENDAR'
     )
 
@@ -2889,7 +4389,8 @@ def sp_render_calendar_page(projects_df):
 
     overdue = sp_overdue(p, today)
     due7 = len(sp_upcoming_live(p, today, 7)) \
-        + len(sp_upcoming_uat(p, today, 7))
+        + len(sp_upcoming_uat(p, today, 7)) \
+        + len(sp_upcoming_deadline(p, today, 7))
     uat30 = len(sp_upcoming_uat(p, today, 30))
     live30 = len(sp_upcoming_live(p, today, 30))
 
@@ -2907,7 +4408,7 @@ def sp_render_calendar_page(projects_df):
             uat30 if p.attrs.get("has_uat") else "–",
             "#2563EB",
             "next 30 days" if p.attrs.get("has_uat")
-            else "add 'UAT Date' column", "🟡"))
+            else "add 'Received on UAT Date' column", "🟡"))
     with k4:
         st.html(sp_kpi("GO-LIVE SOON", live30, "#006747",
                        "next 30 days", "🟢"))
@@ -2915,19 +4416,173 @@ def sp_render_calendar_page(projects_df):
     if not p.attrs.get("has_uat"):
         st.info(
             "💡 UAT dates are not in your project sheet yet. Add a column "
-            "named **UAT Date** in projects.xlsx and UAT dates will appear "
-            "here automatically."
+            "named **Received on UAT Date** in projects.xlsx and UAT dates "
+            "will appear here automatically."
         )
 
     years = sorted({
         int(y) for y in pd.concat([
-            p["_added"], p["_live"], p["_uat"]
+            p["_added"], p["_live"], p["_uat"], p["_deadline"],
+            p["_scope"], p["_cmc"], p["_isr"], p["_uat_done"]
         ]).dropna().dt.year.unique()
     } | {today.year})
 
-    tab_due, tab_cal, tab_rep = st.tabs([
-        "📌 What's due", "📅 Month view", "📊 Monthly report"
+    members = sorted(
+        {n for names in p["_members"] for n in names},
+        key=str.lower
+    )
+
+    tab_cal, tab_due, tab_rep = st.tabs([
+        "📅 Calendar", "📌 What's due", "📊 Reports"
     ])
+
+    # ------------------------------------------------------------
+    # CALENDAR  (Month / Week / Year)
+    # ------------------------------------------------------------
+
+    with tab_cal:
+
+        v1, v2 = st.columns([3, 4])
+
+        with v1:
+            view = st.radio(
+                "View",
+                ["Month", "Week", "Year"],
+                horizontal=True,
+                key="sp_cal_view",
+                format_func=lambda v: {
+                    "Month": "📅 Month", "Week": "🗓️ Week",
+                    "Year": "📆 Year"
+                }[v],
+                label_visibility="collapsed"
+            )
+
+        with v2:
+            st.caption(SP_VIEW_HELP[view])
+
+        anchor = sp_cal_nav(today, view)
+        a = pd.Timestamp(anchor)
+
+        kind_options = [
+            k for k in SP_CHIP
+            if not (k == "new" and p.attrs.get("added_is_scope"))
+        ]
+
+        f1, f2, f3, f4 = st.columns([3, 2, 2, 1])
+
+        with f1:
+            text = st.text_input(
+                "Search",
+                placeholder="Project or person name…",
+                key="sp_cal_search"
+            )
+
+        with f2:
+            member = st.selectbox(
+                "Team member", ["All"] + members, key="sp_cal_member"
+            )
+
+        with f3:
+            preset = st.selectbox(
+                "Show",
+                list(SP_PRESETS),
+                format_func=lambda k: SP_PRESETS[k][0],
+                key="sp_cal_preset"
+            )
+
+        with f4:
+            st.html("<div style='height:1.65rem'></div>")
+            st.button(
+                "↺ Reset", key="sp_cal_reset", width="stretch",
+                on_click=sp_cal_reset_filters,
+                help="Clear the search and filters"
+            )
+
+        kinds = kind_options
+
+        if preset == "custom":
+            kinds = st.multiselect(
+                "Types to show",
+                kind_options,
+                default=kind_options,
+                format_func=lambda k: SP_CHIP[k][2],
+                key="sp_cal_kinds"
+            )
+
+        events = sp_cal_visible(
+            sp_cal_events(p, today, None if member == "All" else member),
+            text, preset, kinds
+        )
+
+        legend_kinds = [
+            k for k in kind_options if any(e["kind"] == k for e in events)
+        ]
+
+        if view == "Month":
+
+            y, m = a.year, a.month
+            start = pd.Timestamp(y, m, 1)
+            end = pd.Timestamp(y, m, _pycal.monthrange(y, m)[1])
+            shown = sp_cal_range(events, start, end)
+
+            st.html(sp_cal_legend(shown, legend_kinds))
+            st.html(sp_cal_month_html(shown, y, m, today))
+
+            sp_section(
+                f"📋 Everything in {_pycal.month_name[m]} {y} "
+                f"({len(shown)})",
+                "Same events as the calendar, in a readable list."
+            )
+            st.html(sp_event_cards(
+                shown, today,
+                "No events in this month. Try ◀ ▶, or press ↺ Reset."
+            ))
+
+        elif view == "Week":
+
+            start = a - pd.Timedelta(days=a.weekday())
+            end = start + pd.Timedelta(days=6)
+            shown = sp_cal_range(events, start, end)
+
+            st.html(sp_cal_legend(shown, legend_kinds))
+            st.html(sp_cal_week_html(shown, start, today))
+
+            sp_section(
+                f"📋 Everything in this week ({len(shown)})",
+                f"{start.strftime('%d %b')} – {end.strftime('%d %b %Y')}"
+            )
+            st.html(sp_event_cards(
+                shown, today,
+                "No events in this week. Try ◀ ▶, or press ↺ Reset."
+            ))
+
+        else:
+
+            y = a.year
+            shown = sp_cal_range(
+                events, pd.Timestamp(y, 1, 1), pd.Timestamp(y, 12, 31)
+            )
+
+            st.html(sp_cal_legend(shown, legend_kinds))
+            st.html(sp_cal_year_html(shown, y, today))
+
+            sp_section(
+                f"📋 Month by month - {y} ({len(shown)})",
+                "Open a month to see every event in it."
+            )
+
+            for mth in range(1, 13):
+
+                items = [e for e in shown if e["date"].month == mth]
+
+                if not items:
+                    continue
+
+                with st.expander(
+                    f"{_pycal.month_name[mth]} {y}  ({len(items)})",
+                    expanded=(y == today.year and mth == today.month)
+                ):
+                    st.html(sp_event_cards(items, today, ""))
 
     # ------------------------------------------------------------
     # WHAT'S DUE
@@ -2935,12 +4590,16 @@ def sp_render_calendar_page(projects_df):
 
     with tab_due:
 
-        c1, c2 = st.columns([3, 2])
+        st.caption(
+            "Your to-do list: what is already late, and what is coming up."
+        )
+
+        c1, c2, c3 = st.columns([3, 2, 2])
 
         with c1:
             show = st.radio(
                 "Show",
-                ["Everything", "Overdue", "UAT", "Go-live"],
+                ["Everything", "Overdue", "UAT", "Go-live", "Deadline"],
                 horizontal=True,
                 key="sp_due_show"
             )
@@ -2954,33 +4613,40 @@ def sp_render_calendar_page(projects_df):
                 key="sp_due_window"
             )
 
+        with c3:
+            due_member = st.selectbox(
+                "Team member", ["All"] + members, key="sp_due_member"
+            )
+
         end = today + pd.Timedelta(days=window)
-        items = sp_collect_events(p, today)
+        all_events = sp_cal_events(
+            p, today, None if due_member == "All" else due_member
+        )
 
-        late_items = [i for i in items if i["kind"] == "late"]
-        soon = [i for i in items
-                if i["kind"] in ("uat", "live") and i["date"] <= end]
+        late_items = [e for e in all_events if e["kind"] == "late"]
+        soon = [
+            e for e in all_events
+            if e["kind"] in ("uat", "live", "deadline")
+            and e["pending"] and today <= e["date"] <= end
+        ]
 
-        if show == "UAT":
-            late_items = [i for i in late_items if i.get("what") == "UAT"]
-            soon = [i for i in soon if i["kind"] == "uat"]
-        elif show == "Go-live":
-            late_items = [i for i in late_items
-                          if i.get("what") == "Go-live"]
-            soon = [i for i in soon if i["kind"] == "live"]
+        wanted = SP_DUE_WHAT.get(show)
+
+        if wanted:
+            late_items = [e for e in late_items if e["what"] == wanted]
+            soon = [e for e in soon if e["what"] == wanted]
+
         elif show == "Overdue":
             soon = []
 
-        if show in ("Everything", "Overdue", "UAT", "Go-live"):
-            sp_section(
-                f"🔴 Overdue ({len(late_items)})",
-                "These dates have passed and the project is not LIVE yet.",
-                "#DC2626"
-            )
-            st.html(sp_event_cards(
-                late_items[:40], today,
-                "🎉 Nothing is overdue."
-            ))
+        sp_section(
+            f"🔴 Overdue ({len(late_items)})",
+            "These dates have passed and the project is not LIVE yet.",
+            "#DC2626"
+        )
+        st.html(sp_event_cards(
+            late_items[:40], today, "🎉 Nothing is overdue."
+        ))
 
         if show != "Overdue":
             sp_section(
@@ -2993,112 +4659,12 @@ def sp_render_calendar_page(projects_df):
             ))
 
     # ------------------------------------------------------------
-    # MONTH VIEW
-    # ------------------------------------------------------------
-
-    with tab_cal:
-
-        year, month = sp_month_picker("sp_cal", today, years)
-
-        st.html(sp_legend_html())
-
-        month_items, events = sp_month_event_list(p, year, month, today)
-
-        st.html(sp_calendar_html(events, year, month, today))
-
-        sp_section(
-            f"📋 Everything in {_pycal.month_name[month]} {year} "
-            f"({len(month_items)})",
-            "Same events as the calendar, in a readable list."
-        )
-
-        st.html(sp_event_cards(
-            month_items, today, "No events in this month."
-        ))
-
-    # ------------------------------------------------------------
-    # MONTHLY REPORT
+    # REPORTS  (weekly / monthly / yearly / multi-year)
     # ------------------------------------------------------------
 
     with tab_rep:
+        sp_render_report(p, today, years, members)
 
-        s_year, s_month = sp_month_picker("sp_rep", today, years)
-
-        done = sp_completed_in_month(p, s_year, s_month)
-        new = sp_added_in_month(p, s_year, s_month)
-        planned = p[
-            sp_in_month(p["_live"], s_year, s_month)
-            & ~p["_status"].isin(SP_DONE)
-        ]
-
-        a, b, c = st.columns(3)
-
-        with a:
-            st.html(sp_kpi("COMPLETED", len(done), "#006747",
-                           "projects that went LIVE", "✅"))
-        with b:
-            st.html(sp_kpi("NEW PROJECTS", len(new), "#2563EB",
-                           "added this month", "🆕"))
-        with c:
-            st.html(sp_kpi("STILL PENDING", len(planned), "#F59E0B",
-                           "planned this month, not live", "⏳"))
-
-        sp_section("✅ Projects completed")
-
-        st.html(sp_event_cards(
-            [{"kind": "done", "date": r["_live"], "project": r["Mandate"],
-              "member": r["Allocation"], "status": r["Status"]}
-             for _, r in done.iterrows()],
-            today, "No project went LIVE in this month."
-        ))
-
-        sp_section("🆕 New projects added")
-
-        st.html(sp_event_cards(
-            [{"kind": "new", "date": r["_added"], "project": r["Mandate"],
-              "member": r["Allocation"], "status": r["Status"]}
-             for _, r in new.iterrows()],
-            today, "No new project was added in this month."
-        ))
-
-        sp_section("📈 Last 12 months", "Completed vs new projects.")
-
-        series = sp_month_series(p, today, 12)
-
-        fig = px.bar(
-            series,
-            x="Month",
-            y=["Completed (LIVE)", "New Projects"],
-            barmode="group",
-            color_discrete_sequence=["#006747", "#2563EB"]
-        )
-
-        fig.update_layout(
-            height=300,
-            margin=dict(l=10, r=10, t=10, b=10),
-            legend_title_text="",
-            yaxis_title="Projects",
-            xaxis_title=""
-        )
-
-        st.plotly_chart(fig, use_container_width=True)
-
-        sp_section(
-            "📝 Ready-to-send status update",
-            "Copy this into an email, or download it."
-        )
-
-        summary = sp_month_summary_text(p, s_year, s_month, today)
-
-        st.code(summary, language=None)
-
-        st.download_button(
-            "⬇ Download summary (.txt)",
-            summary,
-            f"SmartPay_Summary_{s_year}_{s_month:02d}.txt",
-            "text/plain",
-            width="stretch"
-        )
 
 
 # =====================================================================
@@ -8460,6 +10026,70 @@ elif page == "Projects":
         color:#374151;
     }
 
+    /* ---------- stage dates (one stacked column) ---------- */
+
+    .stage-dates {
+        display:flex;
+        flex-direction:column;
+        gap:3px;
+        min-width:190px;
+    }
+
+    .stage-line {
+        display:flex;
+        align-items:center;
+        gap:6px;
+        font-size:12px;
+        line-height:1.25;
+        white-space:nowrap;
+    }
+
+    .stage-dot {
+        width:8px;
+        height:8px;
+        border-radius:50%;
+        flex:none;
+        background:#9CA3AF;
+    }
+
+    .stage-scope    { background:#A21CAF; }
+    .stage-uat      { background:#F59E0B; }
+    .stage-uat_done { background:#EA580C; }
+    .stage-isr      { background:#0D9488; }
+    .stage-cmc      { background:#4F46E5; }
+    .stage-live     { background:#16A34A; }
+    .stage-deadline { background:#1E293B; }
+
+    .stage-lbl {
+        color:#6B7280;
+        font-weight:600;
+        flex:1;
+    }
+
+    .stage-val {
+        color:#111827;
+        font-weight:700;
+        font-variant-numeric:tabular-nums;
+    }
+
+    .date-tbd {
+        color:#9CA3AF;
+        font-weight:600;
+    }
+
+    .stage-note {
+        font-style:italic;
+    }
+
+    .stage-flag {
+        font-size:10px;
+        font-weight:800;
+        margin-left:4px;
+    }
+
+    .date-late { color:#B91C1C; }
+    .date-soon { color:#B45309; }
+
     </style>
     """, unsafe_allow_html=True)
 
@@ -8484,36 +10114,12 @@ elif page == "Projects":
 
 
     # =====================================================
-    # LIVE DATE FORMAT
+    # DATE COLUMNS
+    # Stage Dates (scoping / UAT / IS review / CMC) are stacked in ONE
+    # column; Live Date and Deadline keep their own columns.
     # =====================================================
 
-    if "Live Date" in display_df.columns:
-
-        def format_live_date(value):
-
-            if pd.isna(value):
-                return "TBD"
-
-            value = str(value).strip()
-
-            if value.upper() == "BAU":
-                return "BAU"
-
-            parsed = pd.to_datetime(
-                value,
-                errors="coerce"
-            )
-
-            if pd.notna(parsed):
-                return parsed.strftime("%Y-%m-%d")
-
-            return value
-
-
-        display_df["Live Date"] = (
-            display_df["Live Date"]
-            .apply(format_live_date)
-        )
+    display_df = sp_build_project_table(display_df)
 
 
     # =====================================================
@@ -10704,13 +12310,16 @@ elif page == "Analytics":
 
         display_person_df = person_df.copy()
 
-        for col in ["Date", "Live Date"]:
+        for col in list(dict.fromkeys(
+            ["Date", "Live Date",
+             *sp_find_date_columns(display_person_df.columns).values()]
+        )):
 
             if col in display_person_df.columns:
 
                 original = display_person_df[col].copy()
 
-                parsed = pd.to_datetime(original, errors="coerce")
+                parsed = sp_to_dt(original)
 
                 formatted = parsed.dt.strftime("%Y-%m-%d")
 
