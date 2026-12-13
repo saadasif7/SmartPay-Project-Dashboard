@@ -2372,6 +2372,21 @@ def sp_date_text(value):
     return raw, "text", pd.NaT
 
 
+def sp_note_chip_html(text):
+    """BAU / On Hold / ... as one small tag."""
+
+    low = text.strip().lower()
+
+    if low == "bau":
+        css = "date-chip date-chip-bau"
+    elif "hold" in low:
+        css = "date-chip date-chip-hold"
+    else:
+        css = "date-chip"
+
+    return f'<span class="{css}">{sp_esc(text.strip())}</span>'
+
+
 def sp_stage_timeline_html(row, cols, status="", today=None):
     """Every date of one project (stages, Live, Deadline) stacked inside
     ONE table cell. Empty / TBD dates are left out."""
@@ -2391,6 +2406,12 @@ def sp_stage_timeline_html(row, cols, status="", today=None):
             continue
 
         items.append([key, label, text, kind, ts])
+
+    # every filled cell says the same word (BAU / On Hold ...): show just
+    # that word as a tag instead of a list of identical lines
+    if items and all(it[3] == "text" for it in items) \
+            and len({it[2].strip().lower() for it in items}) == 1:
+        return sp_note_chip_html(items[0][2])
 
     by_key = {it[0]: it for it in items}
 
@@ -10089,6 +10110,20 @@ elif page == "Projects":
 
     .date-late { color:#B91C1C; }
     .date-soon { color:#B45309; }
+
+    .date-chip {
+        display:inline-block;
+        padding:3px 14px;
+        border-radius:999px;
+        font-size:12px;
+        font-weight:800;
+        letter-spacing:.3px;
+        background:#F3F4F6;
+        color:#374151;
+    }
+
+    .date-chip-bau  { background:#E0F2FE; color:#075985; }
+    .date-chip-hold { background:#FEF3C7; color:#92400E; }
 
     </style>
     """, unsafe_allow_html=True)
